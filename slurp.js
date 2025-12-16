@@ -31,6 +31,14 @@ function chainEnvKey(name) {
   return `${name.toUpperCase().replace(/[^A-Z0-9]/g, "_")}_RPC_URL`;
 }
 
+function parseBigIntArg(raw, label) {
+  try {
+    return BigInt(raw);
+  } catch (e) {
+    throw new Error(`Invalid ${label} value (expecting integer): ${raw}`);
+  }
+}
+
 function parseArgs(argv) {
   const opts = { filters: [] };
   const next = (i, name) => {
@@ -46,10 +54,10 @@ function parseArgs(argv) {
       opts.address = next(i, arg);
       i++;
     } else if (arg === "--from" || arg === "-f") {
-      opts.from = BigInt(next(i, arg));
+      opts.from = parseBigIntArg(next(i, arg), "--from");
       i++;
     } else if (arg === "--to" || arg === "-t") {
-      opts.to = BigInt(next(i, arg));
+      opts.to = parseBigIntArg(next(i, arg), "--to");
       i++;
     } else if (arg === "--rpc" || arg === "-r") {
       opts.rpc = next(i, arg);
@@ -61,7 +69,7 @@ function parseArgs(argv) {
       opts.filters.push(next(i, arg));
       i++;
     } else if (arg === "--batch" || arg === "-b") {
-      opts.batch = BigInt(next(i, arg));
+      opts.batch = parseBigIntArg(next(i, arg), "--batch");
       i++;
     } else if (arg === "--csv") {
       opts.csv = next(i, arg);
@@ -167,10 +175,10 @@ async function fetchLogs(provider, baseFilter, fromBlock, toBlock, batch) {
 }
 
 async function hydrateTimestamps(provider, logs) {
-  const unique = [...new Set(logs.map((l) => l.blockHash))];
-  const blocks = await Promise.all(unique.map((hash) => provider.getBlock(hash)));
+  const uniqueBlocks = [...new Set(logs.map((l) => l.blockNumber.toString()))];
+  const blocks = await Promise.all(uniqueBlocks.map((bn) => provider.getBlock(Number(bn))));
   const map = new Map();
-  for (const blk of blocks) map.set(blk.hash, Number(blk.timestamp));
+  for (const blk of blocks) map.set(BigInt(blk.number), Number(blk.timestamp));
   return map;
 }
 
@@ -178,7 +186,7 @@ function applyFilters(decodedRow, fragment, clauses) {
   if (!clauses.length) return true;
   for (const clause of clauses) {
     const idx = fragment.inputs.findIndex((i) => i.name === clause.field);
-    if (idx === -1) return false;
+    if (idx === -1) throw new Error(`Filter references unknown field "${clause.field}"`);
     const actual = decodedRow[idx];
     const expected = coerceValue(clause.rawValue, actual);
     const lhs = typeof actual === "string" ? actual.toLowerCase() : actual;
@@ -214,9 +222,13 @@ async function main() {
   const rpcUrl = args.rpc || process.env[chainKey] || process.env.RPC_URL;
   if (!rpcUrl) throw new Error(`Provide --rpc or set ${chainKey} (or RPC_URL) in env/.env`);
 
+  if (args.address && !/^0x[0-9a-fA-F]{40}$/.test(args.address)) {
+    throw new Error(`Invalid contract address: ${args.address}`);
+  }
+
   const fragment = parseFragment(args.event);
   const iface = new Interface([fragment]);
-  const topic0 = fragment.topicHash;
+  const topic0 = fragment.topicHash || iface.getEvent(fragment.format()).topicHash;
   const filters = normalizeFilters(args.filters);
 
   const provider = new JsonRpcProvider(rpcUrl);
@@ -233,10 +245,16 @@ async function main() {
   const blockTimes = await hydrateTimestamps(provider, logs);
   const rows = [];
   for (const log of logs) {
-    const decoded = iface.decodeEventLog(fragment, log.data, log.topics);
+    let decoded;
+    try {
+      decoded = iface.decodeEventLog(fragment, log.data, log.topics);
+    } catch (e) {
+      console.error(`Failed to decode log at block ${log.blockNumber} tx ${log.transactionHash}: ${e.message}`);
+      continue;
+    }
     const ok = applyFilters(decoded, fragment, filters);
     if (!ok) continue;
-    const timestamp = blockTimes.get(log.blockHash) ?? null;
+    const timestamp = blockTimes.get(BigInt(log.blockNumber)) ?? null;
     rows.push({
       timestamp,
       blockNumber: Number(log.blockNumber),
